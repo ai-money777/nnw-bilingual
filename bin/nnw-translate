@@ -1,0 +1,26 @@
+#!/bin/bash
+# nnw-translate — NetNewsWire 中英对照服务管理命令
+
+LABEL="com.nnwtranslate.server"
+PLIST="$HOME/Library/LaunchAgents/com.nnwtranslate.server.plist"
+PORT=8765
+U=$(id -u)
+
+case "${1:-status}" in
+	start)
+		launchctl bootstrap "gui/$U" "$PLIST" 2>/dev/null || launchctl kickstart "gui/$U/$LABEL"
+		echo "翻译服务已启动" ;;
+	stop)
+		launchctl bootout "gui/$U/$LABEL" 2>/dev/null
+		echo "翻译服务已停止" ;;
+	restart)
+		launchctl kickstart -k "gui/$U/$LABEL"
+		echo "翻译服务已重启" ;;
+	status)
+		launchctl print "gui/$U/$LABEL" 2>/dev/null | grep -E "state =|pid =" | head -2
+		curl -sk -m 3 "https://127.0.0.1:$PORT/health" && echo ;;
+	log)
+		tail -n 40 -f "$HOME/.nnw-translate/logs/server.log" ;;
+	*)
+		echo "用法: nnw-translate {start|stop|restart|status|log}" ;;
+esac

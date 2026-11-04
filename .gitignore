@@ -1,0 +1,12 @@
+# 个人配置与运行时数据
+config.json
+cache.db
+certs/
+logs/
+requests.log
+
+# 系统文件
+.DS_Store
+
+# 本地测试产物
+*.log

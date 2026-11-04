@@ -1,0 +1,302 @@
+<!--
+  中英对照主题（NetNewsWire）
+  原理：文章加载后，用 JavaScript 找出英文段落，发给本机 127.0.0.1:8765
+        翻译服务（DeepSeek），把中文译文插在每段英文下面。
+  中文文章会自动跳过，不需要任何配置。
+-->
+<div class="feedHeader">
+	<div class="articleTitle">
+		<h1><a href="[[preferred_link]]">[[title]]</a></h1>
+	</div>
+	<div class="feedMeta">
+		<a class="feedName" href="[[feed_link]]">[[feed_link_title]]</a>
+		<span class="byline">[[byline]]</span>
+	</div>
+</div>
+
+<article>
+	<div id="bodyContainer" class="articleBody [[text_size_class]]">[[body]]</div>
+	<div class="[[dateline_style]]"><a href="[[preferred_link]]">[[datetime_medium]]</a></div>
+	<div class="externalLink"><a href="[[external_link]]">[[external_link]]</a></div>
+</article>
+
+
+
+<div id="nnw-zh-status" class="nnw-zh-hide"></div>
+<button id="nnw-zh-toggle" title="显示 / 隐藏中文译文">中</button>
+
+<script type="text/javascript">
+(function () {
+	'use strict';
+
+	var API = 'https://127.0.0.1:8765/translate';
+	var HEALTH = 'https://127.0.0.1:8765/health';
+	var BATCH = 8;
+
+	var statusEl = document.getElementById('nnw-zh-status');
+	var toggleEl = document.getElementById('nnw-zh-toggle');
+	var seen = Object.create(null);
+	var total = 0, done = 0, running = false;
+
+	/* ---------------- 工具 ---------------- */
+
+	function textOf(el) {
+		return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+	}
+
+	function isEnglish(t) {
+		var s = t.replace(/\s+/g, '');
+		if (s.length < 18) { return false; }
+		var cjk = (s.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g) || []).length;
+		var latin = (s.match(/[A-Za-z]/g) || []).length;
+		if (latin < 15) { return false; }
+		if (cjk / s.length > 0.12) { return false; }
+		return true;
+	}
+
+	function insertZh(el, zh) {
+		var d = document.createElement('div');
+		d.className = 'nnw-zh';
+		d.textContent = zh.trim();
+		var tag = el.tagName;
+		if (tag === 'LI' || tag === 'TD' || tag === 'TH' || tag === 'DD' || el.id === 'bodyContainer') {
+			el.appendChild(d);
+		} else {
+			el.insertAdjacentElement('afterend', d);
+		}
+	}
+
+	function showStatus(msg, kind) {
+		statusEl.textContent = msg;
+		statusEl.className = kind || '';
+	}
+
+	function hideStatus() {
+		statusEl.className = 'nnw-zh-hide';
+	}
+
+	function updateStatus() {
+		if (running) {
+			showStatus('翻译中 ' + done + '/' + total, '');
+		}
+	}
+
+	/* ---------------- 收集候选段落 ---------------- */
+
+	/* 有些 feed 把整篇文章塞进一个 <p>，用 <br><br> 分段。
+	   这里先把它拆成真正的段落，才能做到逐段对照。 */
+	function unbrParagraphs(scope) {
+		var ps = Array.prototype.slice.call(scope.querySelectorAll('p'));
+		for (var pi = 0; pi < ps.length; pi++) {
+			var p = ps[pi];
+			if (p.getAttribute('data-nnw-split')) { continue; }
+			var brs = p.getElementsByTagName('br');
+			if (brs.length < 2) { continue; }
+			var parts = [];
+			var cur = [];
+			var nodes = Array.prototype.slice.call(p.childNodes);
+			for (var i = 0; i < nodes.length; i++) {
+				var n = nodes[i];
+				if (n.nodeName === 'BR') { parts.push(cur); cur = []; }
+				else { cur.push(n); }
+			}
+			parts.push(cur);
+			/* 太短的片段并到上一段，避免把软换行拆碎 */
+			var merged = [];
+			var buf = [];
+			for (var j = 0; j < parts.length; j++) {
+				buf = buf.concat(parts[j]);
+				var t = buf.map(function (x) { return x.textContent || ''; }).join('').trim();
+				if (t.length >= 40) { merged.push(buf); buf = []; }
+			}
+			if (buf.length) { merged.push(buf); }
+			if (merged.length < 2) { continue; }
+			p.setAttribute('data-nnw-split', '1');
+			for (var k = 0; k < merged.length; k++) {
+				var np = document.createElement('p');
+				var frag = merged[k];
+				for (var m = 0; m < frag.length; m++) { np.appendChild(frag[m]); }
+				p.parentNode.insertBefore(np, p);
+			}
+			p.parentNode.removeChild(p);
+		}
+	}
+
+	function collect() {
+		var scope = document.getElementById('bodyContainer') || document.body;
+		var out = [];
+		var covered = [];
+		var bodyCount = 0;
+
+		function coveredBy(el) {
+			for (var i = 0; i < covered.length; i++) {
+				if (covered[i] === el) { return true; }
+				if (covered[i].contains && covered[i].contains(el)) { return true; }
+			}
+			return false;
+		}
+
+		function add(el, text) {
+			covered.push(el);
+			out.push({ el: el, text: text });
+		}
+
+		/* 标题 */
+		var h1 = document.querySelector('.articleTitle h1');
+		if (h1) {
+			var t = textOf(h1);
+			if (isEnglish(t)) {
+				add(h1, t);
+				seen[t.slice(0, 80)] = true;
+			}
+		}
+
+		/* 主路径：块级段落 */
+		var BLOCK = 'p, li, h2, h3, h4, blockquote, figcaption, td, dd';
+		var nodes = scope.querySelectorAll(BLOCK);
+		for (var i = 0; i < nodes.length; i++) {
+			var el = nodes[i];
+			if (el.closest('.nnw-zh, pre, code')) { continue; }
+			/* 含子块时只翻子块，避免重复 */
+			if (el.querySelector(BLOCK)) { continue; }
+			if (coveredBy(el)) { continue; }
+			var t2 = textOf(el);
+			if (!isEnglish(t2)) { continue; }
+			var k = t2.slice(0, 80);
+			if (seen[k]) { continue; }
+			seen[k] = true;
+			bodyCount++;
+			add(el, t2);
+		}
+
+		/* 兜底：正文只有裸文本（没有任何块级段落）时，按文本节点找块级父元素 */
+		if (bodyCount === 0) {
+			var walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, null);
+			var node;
+			while ((node = walker.nextNode())) {
+				var raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+				if (raw.length < 40 || !isEnglish(raw)) { continue; }
+				var parent = node.parentNode;
+				if (!parent || parent.nodeType !== 1) { continue; }
+				if (parent.closest('.nnw-zh, pre, code, script, style')) { continue; }
+				if (!/^(P|DIV|LI|BLOCKQUOTE|TD|DD|H[1-6]|SECTION|ARTICLE)$/.test(parent.tagName)) { continue; }
+				if (coveredBy(parent)) { continue; }
+				var pt = textOf(parent);
+				if (pt.length < 40 || !isEnglish(pt)) { continue; }
+				var k2 = pt.slice(0, 80);
+				if (seen[k2]) { continue; }
+				seen[k2] = true;
+				add(parent, pt);
+			}
+		}
+
+		return out;
+	}
+
+	/* ---------------- 调翻译服务 ---------------- */
+
+	function post(texts, timeoutMs) {
+		var ctrl = new AbortController();
+		var timer = setTimeout(function () { ctrl.abort(); }, timeoutMs || 180000);
+		return fetch(API, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ texts: texts }),
+			signal: ctrl.signal
+		}).then(function (r) {
+			clearTimeout(timer);
+			if (!r.ok) {
+				return r.text().then(function (t) {
+					throw new Error('HTTP ' + r.status + ' ' + t.slice(0, 160));
+				});
+			}
+			return r.json();
+		}, function (e) {
+			clearTimeout(timer);
+			throw e;
+		});
+	}
+
+	function health() {
+		return fetch(HEALTH, { method: 'GET' }).then(function (r) { return r.json(); });
+	}
+
+	/* ---------------- 主流程 ---------------- */
+
+	function fail(e) {
+		running = false;
+		var msg = String(e && e.message || e);
+		if (/Failed to fetch|Load failed|NetworkError|AbortError/.test(msg)) {
+			showStatus('翻译服务未启动，请在终端运行 nnw-translate 启动', 'nnw-zh-error');
+		} else {
+			showStatus('翻译失败：' + msg.slice(0, 120), 'nnw-zh-error');
+		}
+	}
+
+	function run() {
+		if (running) { return; }
+		var scope = document.getElementById('bodyContainer') || document.body;
+		unbrParagraphs(scope);
+		var items = collect();
+		if (!items.length) { return; }
+		total = items.length;
+		done = 0;
+		running = true;
+		updateStatus();
+
+		health().then(function (h) {
+			if (!h.configured) {
+				running = false;
+				showStatus('翻译服务未配置 DeepSeek key', 'nnw-zh-error');
+				return;
+			}
+			var queue = items.slice();
+			(function next() {
+				if (!queue.length) {
+					running = false;
+					showStatus('已翻译 ' + done + ' 段', 'nnw-zh-ok');
+					setTimeout(hideStatus, 2200);
+					return;
+				}
+				var chunk = queue.splice(0, BATCH);
+				post(chunk.map(function (x) { return x.text; })).then(function (res) {
+					var arr = (res && res.translations) || [];
+					chunk.forEach(function (item, k) {
+						var zh = arr[k];
+						if (zh && zh.trim()) {
+							/* 中文和英文完全相同就跳过 */
+							if (zh.trim() !== item.text.trim()) {
+								insertZh(item.el, zh);
+								done++;
+							}
+						}
+					});
+					updateStatus();
+					next();
+				}).catch(fail);
+			})();
+		}).catch(fail);
+	}
+
+	/* ---------------- 交互 ---------------- */
+
+	toggleEl.addEventListener('click', function () {
+		document.body.classList.toggle('nnw-zh-hidden');
+		toggleEl.classList.toggle('off');
+	});
+
+	/* 不依赖 load 事件（长文/图片可能永远等不到），DOM 就绪后直接开始 */
+	var started = false;
+	function scheduleRun() {
+		if (started) { return; }
+		started = true;
+		setTimeout(run, 150);
+	}
+	if (document.readyState === 'loading') {
+		document.addEventListener('DOMContentLoaded', scheduleRun);
+		setTimeout(scheduleRun, 2500); /* 兜底 */
+	} else {
+		scheduleRun();
+	}
+})();
+</script>

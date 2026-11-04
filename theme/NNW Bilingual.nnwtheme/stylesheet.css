@@ -1,0 +1,256 @@
+/* 中英对照主题 —— 样式 */
+
+:root {
+	--nnw-bg: #ffffff;
+	--nnw-fg: #1d1d1f;
+	--nnw-fg-soft: #55565a;
+	--nnw-rule: #d8d8dc;
+	--nnw-zh-border: #4f6ef7;
+	--nnw-zh-bg: rgba(79, 110, 247, 0.045);
+	--nnw-link: #2b5cd9;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--nnw-bg: #1c1c1e;
+		--nnw-fg: #e6e6e8;
+		--nnw-fg-soft: #a5a5aa;
+		--nnw-rule: #3a3a3e;
+		--nnw-zh-border: #7f96ff;
+		--nnw-zh-bg: rgba(127, 150, 255, 0.07);
+		--nnw-link: #8fb0ff;
+	}
+}
+
+html {
+	scrollbar-gutter: stable;
+}
+
+body {
+	background: var(--nnw-bg);
+	color: var(--nnw-fg);
+	margin: 0;
+	padding: 28px 34px 64px;
+	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+		"Hiragino Sans GB", "Helvetica Neue", sans-serif;
+	font-size: 16px;
+	line-height: 1.68;
+	-webkit-font-smoothing: antialiased;
+}
+
+.articleBody,
+article {
+	max-width: 44em;
+	margin-left: auto;
+	margin-right: auto;
+}
+
+a {
+	color: var(--nnw-link);
+	text-decoration: none;
+}
+
+a:hover {
+	text-decoration: underline;
+}
+
+/* ---------------- 头部 ---------------- */
+
+.feedHeader {
+	max-width: 44em;
+	margin: 0 auto 1.4em;
+}
+
+.articleTitle h1 {
+	font-size: 1.72em;
+	line-height: 1.28;
+	margin: 0 0 0.35em;
+	letter-spacing: -0.01em;
+}
+
+.articleTitle h1 a {
+	color: var(--nnw-fg);
+}
+
+.feedMeta {
+	font-size: 0.86em;
+	color: var(--nnw-fg-soft);
+	display: flex;
+	gap: 0.9em;
+	flex-wrap: wrap;
+	align-items: baseline;
+	border-bottom: 1px solid var(--nnw-rule);
+	padding-bottom: 0.9em;
+}
+
+.feedMeta a {
+	color: var(--nnw-fg-soft);
+	font-weight: 600;
+}
+
+/* ---------------- 正文 ---------------- */
+
+img,
+video,
+iframe {
+	max-width: 100%;
+	height: auto;
+}
+
+p {
+	margin: 0 0 1.05em;
+}
+
+h2, h3, h4 {
+	line-height: 1.35;
+	margin: 1.6em 0 0.6em;
+}
+
+blockquote {
+	margin: 1.2em 0;
+	padding: 0.2em 0 0.2em 1em;
+	border-left: 3px solid var(--nnw-rule);
+	color: var(--nnw-fg-soft);
+}
+
+pre {
+	background: rgba(127, 127, 127, 0.1);
+	padding: 0.9em 1em;
+	border-radius: 8px;
+	overflow-x: auto;
+	font-size: 0.86em;
+}
+
+code {
+	font-family: "SF Mono", ui-monospace, Menlo, monospace;
+	font-size: 0.9em;
+}
+
+hr {
+	border: none;
+	border-top: 1px solid var(--nnw-rule);
+	margin: 1.8em 0;
+}
+
+ul, ol {
+	padding-left: 1.4em;
+}
+
+li {
+	margin-bottom: 0.5em;
+}
+
+.articleDateline,
+.articleDatelineTitle {
+	font-size: 0.82em;
+	color: var(--nnw-fg-soft);
+	margin-top: 2em;
+	border-top: 1px solid var(--nnw-rule);
+	padding-top: 0.9em;
+}
+
+.externalLink {
+	font-size: 0.8em;
+	color: var(--nnw-fg-soft);
+	margin-top: 0.6em;
+	word-break: break-all;
+}
+
+/* ---------------- 中文译文 ---------------- */
+
+.nnw-zh {
+	margin: -0.55em 0 1.15em !important;
+	padding: 0.18em 0 0.18em 0.85em !important;
+	border-left: 3px solid var(--nnw-zh-border) !important;
+	background: var(--nnw-zh-bg);
+	color: var(--nnw-fg-soft) !important;
+	font-family: "PingFang SC", "Hiragino Sans GB", -apple-system, sans-serif !important;
+	font-size: 0.96em !important;
+	line-height: 1.8 !important;
+	font-weight: 400 !important;
+	border-radius: 0 4px 4px 0;
+}
+
+/* 标题下的译文 */
+.articleTitle .nnw-zh,
+h1 + .nnw-zh {
+	margin: 0.2em 0 0.6em !important;
+	font-size: 1.02em !important;
+	font-weight: 500 !important;
+	color: var(--nnw-fg-soft) !important;
+	border-left: none !important;
+	background: none !important;
+	padding-left: 0 !important;
+}
+
+/* 列表项 / 表格里的译文 */
+li .nnw-zh,
+td .nnw-zh,
+th .nnw-zh {
+	margin: 0.35em 0 0.2em !important;
+}
+
+/* ---------------- 状态条 / 开关 ---------------- */
+
+#nnw-zh-status {
+	position: fixed;
+	right: 16px;
+	bottom: 16px;
+	z-index: 9999;
+	max-width: 60vw;
+	padding: 8px 14px;
+	border-radius: 999px;
+	font-size: 12.5px;
+	font-family: "PingFang SC", -apple-system, sans-serif;
+	background: rgba(30, 30, 34, 0.86);
+	color: #fff;
+	box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22);
+	-webkit-backdrop-filter: blur(10px);
+	backdrop-filter: blur(10px);
+	transition: opacity 0.25s ease;
+}
+
+#nnw-zh-status.nnw-zh-error {
+	background: rgba(178, 40, 40, 0.92);
+}
+
+#nnw-zh-status.nnw-zh-ok {
+	background: rgba(34, 120, 72, 0.92);
+}
+
+#nnw-zh-status.nnw-zh-hide {
+	opacity: 0;
+	pointer-events: none;
+}
+
+#nnw-zh-toggle {
+	position: fixed;
+	right: 16px;
+	top: 14px;
+	z-index: 9999;
+	width: 30px;
+	height: 30px;
+	border-radius: 50%;
+	border: 1px solid rgba(127, 127, 127, 0.35);
+	background: rgba(127, 127, 127, 0.14);
+	color: var(--nnw-fg);
+	font-size: 12px;
+	font-weight: 600;
+	font-family: "PingFang SC", -apple-system, sans-serif;
+	cursor: pointer;
+	opacity: 0.55;
+	transition: opacity 0.2s;
+}
+
+#nnw-zh-toggle:hover {
+	opacity: 1;
+}
+
+#nnw-zh-toggle.off {
+	opacity: 0.22;
+	text-decoration: line-through;
+}
+
+body.nnw-zh-hidden .nnw-zh {
+	display: none;
+}
