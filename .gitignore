@@ -10,3 +10,6 @@ requests.log
 
 # 本地测试产物
 *.log
+__pycache__/
+*.pyc
+.codegraph/
