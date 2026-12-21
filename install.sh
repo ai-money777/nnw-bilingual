@@ -119,29 +119,79 @@ BASE_URL="${NNW_TRANSLATE_BASE_URL:-$CUR_BASE}"
 MODEL="${NNW_TRANSLATE_MODEL:-$CUR_MODEL}"
 API_KEY="${NNW_TRANSLATE_API_KEY:-$CUR_KEY}"
 
+OPENCODE_GO_BASE="https://opencode.ai/inference/go/openai/v1"
+
+opencode_saved_key() {
+	if [ -n "${OPENCODE_GO_API_KEY:-}" ]; then echo "$OPENCODE_GO_API_KEY"; return; fi
+	if [ -n "${OPENCODE_API_KEY:-}" ]; then echo "$OPENCODE_API_KEY"; return; fi
+	python3 - <<'PY'
+import json, os, sqlite3
+key = ""
+db = os.path.expanduser("~/.local/share/opencode/opencode.db")
+if os.path.exists(db):
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        try:
+            rows = con.execute(
+                "SELECT value FROM credential WHERE active = 1 "
+                "AND integration_id IN ('opencode', 'opencode-go') "
+                "ORDER BY time_updated DESC"
+            ).fetchall()
+        finally:
+            con.close()
+        for (raw,) in rows:
+            try:
+                val = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(val, dict):
+                key = val.get("key") or val.get("access") or val.get("token") or ""
+                if key:
+                    break
+    except sqlite3.Error:
+        pass
+if not key:
+    try:
+        d = json.load(open(os.path.expanduser("~/.local/share/opencode/auth.json")))
+        entry = d.get("opencode-go") or {}
+        key = entry.get("key") or entry.get("access") or ""
+    except Exception:
+        pass
+print(key)
+PY
+}
+if [ -n "$BASE_URL" ] && [[ "$BASE_URL" == *"opencode.ai/inference/go"* ]] && [ -z "$API_KEY" ]; then
+	API_KEY="$(opencode_saved_key)"
+fi
+
 if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
 	echo ""
 	echo "选择翻译服务："
-	echo "  1) DeepSeek            （推荐，便宜）"
-	echo "  2) OpenAI"
-	echo "  3) 硅基流动 SiliconFlow"
-	echo "  4) Ollama 本地模型      （不需要 key）"
-	echo "  5) 自定义 OpenAI 兼容接口"
+	echo "  1) OpenCode Go 订阅    （用 OpenCode Go 额度）"
+	echo "  2) DeepSeek            （便宜）"
+	echo "  3) OpenAI"
+	echo "  4) 硅基流动 SiliconFlow"
+	echo "  5) Ollama 本地模型      （不需要 key）"
+	echo "  6) 自定义 OpenAI 兼容接口"
 	echo ""
 	if [ -n "$BASE_URL" ]; then
 		printf "直接回车保留现有设置（%s / %s）：" "$BASE_URL" "$MODEL"
 	else
-		printf "请选择 [1-5]："
+		printf "请选择 [1-6]："
 	fi
 	read -r CHOICE
 	CHOICE="${CHOICE:-0}"
 
 	case "$CHOICE" in
-		1) BASE_URL="https://api.deepseek.com"; MODEL="deepseek-chat" ;;
-		2) BASE_URL="https://api.openai.com/v1"; MODEL="gpt-4o-mini" ;;
-		3) BASE_URL="https://api.siliconflow.cn/v1"; MODEL="Qwen/Qwen2.5-7B-Instruct" ;;
-		4) BASE_URL="http://localhost:11434/v1"; MODEL="qwen2.5:7b" ;;
-		5)
+		1)
+			BASE_URL="$OPENCODE_GO_BASE"; MODEL="deepseek-v4.1-flash"
+			[ -n "$API_KEY" ] || API_KEY="$(opencode_saved_key)"
+			;;
+		2) BASE_URL="https://api.deepseek.com"; MODEL="deepseek-chat" ;;
+		3) BASE_URL="https://api.openai.com/v1"; MODEL="gpt-4o-mini" ;;
+		4) BASE_URL="https://api.siliconflow.cn/v1"; MODEL="Qwen/Qwen2.5-7B-Instruct" ;;
+		5) BASE_URL="http://localhost:11434/v1"; MODEL="qwen2.5:7b" ;;
+		6)
 			printf "接口地址（例如 https://api.example.com/v1）："; read -r BASE_URL
 			printf "模型名（例如 gpt-4o-mini）："; read -r MODEL
 			;;
@@ -149,15 +199,18 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
 		*) warn "未知选项，保留现有设置" ;;
 	esac
 
-	if [ "$CHOICE" != "4" ]; then
-		if [ -n "$API_KEY" ]; then
-			printf "API Key（回车保留已保存的 key）："
-		else
-			printf "API Key："
-		fi
-		read -r -s KEY_INPUT; echo ""
-		[ -n "$KEY_INPUT" ] && API_KEY="$KEY_INPUT"
-	fi
+	case "$BASE_URL" in
+		http://localhost*|http://127.0.0.1*) : ;;
+		*)
+			if [ -n "$API_KEY" ]; then
+				printf "API Key（回车保留已保存 / 已检测到的 key）："
+			else
+				printf "API Key："
+			fi
+			read -r -s KEY_INPUT; echo ""
+			[ -n "$KEY_INPUT" ] && API_KEY="$KEY_INPUT"
+			;;
+	esac
 fi
 
 [ -n "$BASE_URL" ] || BASE_URL="https://api.deepseek.com"
@@ -172,6 +225,39 @@ if os.path.exists(path):
         cfg = json.load(open(path))
     except Exception:
         cfg = {}
+if not key and "opencode.ai/inference/go" in base:
+    import sqlite3
+    key = os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY") or ""
+    db = os.path.expanduser("~/.local/share/opencode/opencode.db")
+    if not key and os.path.exists(db):
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT value FROM credential WHERE active = 1 "
+                    "AND integration_id IN ('opencode', 'opencode-go') "
+                    "ORDER BY time_updated DESC"
+                ).fetchall()
+            finally:
+                con.close()
+            for (raw,) in rows:
+                try:
+                    val = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(val, dict):
+                    key = val.get("key") or val.get("access") or val.get("token") or ""
+                    if key:
+                        break
+        except sqlite3.Error:
+            key = ""
+    if not key:
+        try:
+            auth = json.load(open(os.path.expanduser("~/.local/share/opencode/auth.json")))
+            entry = auth.get("opencode-go") or {}
+            key = entry.get("key") or entry.get("access") or ""
+        except Exception:
+            key = ""
 cfg.update({"base_url": base, "model": model, "api_key": key})
 cfg.setdefault("batch_size", 16)
 cfg.setdefault("max_text_chars", 4000)
@@ -183,7 +269,7 @@ print("配置已写入")
 PY
 
 if [ -z "$API_KEY" ] && [ "${BASE_URL#*localhost}" = "$BASE_URL" ]; then
-	warn "没有填 API key，翻译会失败。之后可以编辑 $CONFIG 再运行 ./install.sh --yes"
+	warn "没有填 API key，翻译会失败。OpenCode Go 可设为环境变量 OPENCODE_GO_API_KEY，或之后编辑 $CONFIG 再运行 ./install.sh --yes"
 fi
 
 # ---------------------------------------------------------------- 安装文件

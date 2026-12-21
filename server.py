@@ -5,11 +5,16 @@ NetNewsWire 中英对照 —— 本地翻译服务
 
 监听 127.0.0.1:8765，供 NetNewsWire 自定义主题里的 JavaScript 调用。
 支持任何 OpenAI 兼容的 /chat/completions 接口：
+  - OpenCode Go   https://opencode.ai/inference/go/openai/v1  deepseek-v4.1-flash
   - DeepSeek      https://api.deepseek.com            deepseek-chat
   - OpenAI        https://api.openai.com/v1           gpt-4o-mini
   - 硅基流动       https://api.siliconflow.cn/v1       Qwen/Qwen2.5-7B-Instruct
   - Ollama 本地    http://localhost:11434/v1           qwen2.5:7b
   - 任何兼容网关
+
+OpenCode Go 订阅：api_key 留空时，会自动读取
+  OPENCODE_GO_API_KEY / OPENCODE_API_KEY 环境变量，或本机 OpenCode 已登录的
+  ~/.local/share/opencode/auth.json（opencode-go）。
 
 配置：~/.nnw-translate/config.json
 缓存：~/.nnw-translate/cache.db（同一段落只翻一次）
@@ -26,11 +31,11 @@ import json
 import os
 import re
 import sqlite3
-import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.expanduser("~")
@@ -39,6 +44,11 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 CACHE_PATH = os.path.join(CONFIG_DIR, "cache.db")
 CERT_DIR = os.path.join(CONFIG_DIR, "certs")
 LOG_DIR = os.path.join(CONFIG_DIR, "logs")
+OPENCODE_AUTH_PATH = os.path.join(HOME, ".local", "share", "opencode", "auth.json")
+
+# OpenCode Go 用 User-Agent 识别客户端，用 x-opencode-session 复用路由与 prompt 缓存
+USER_AGENT = "nnw-bilingual/1.0"
+OPENCODE_SESSION = "ses_nnw_" + uuid.uuid4().hex
 
 DEFAULT_CONFIG = {
     # OpenAI 兼容接口的地址（不要带 /chat/completions）
@@ -50,6 +60,13 @@ DEFAULT_CONFIG = {
     # 单段文字超过这个长度会被截断
     "max_text_chars": 4000,
     "temperature": 0.2,
+    # 单次上游请求超时 / 尝试次数 / 重试退避
+    "upstream_timeout": 60,
+    "upstream_attempts": 2,
+    "retry_delay": 0.5,
+    # 坏 JSON / 空译文拆分兜底的总时长与最多上游调用次数
+    "fallback_budget": 20,
+    "fallback_max_calls": 12,
 }
 
 MOCK = False
@@ -57,6 +74,55 @@ LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- 配置 / 缓存
+
+def is_opencode_go(cfg):
+    return "opencode.ai/inference/go" in str(cfg.get("base_url", ""))
+
+
+def is_configured(cfg):
+    return MOCK or bool(cfg.get("api_key")) or "localhost" in str(cfg.get("base_url", ""))
+
+
+def opencode_go_key():
+    """从环境变量或 OpenCode 的本地登录态取 OpenCode Go 订阅 key。"""
+    for env in ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"):
+        if os.environ.get(env):
+            return os.environ[env]
+    # OpenCode v2 把凭据存在 opencode.db 的 credential 表（integration_id='opencode'）
+    db_path = os.path.join(HOME, ".local", "share", "opencode", "opencode.db")
+    if os.path.exists(db_path):
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT value FROM credential WHERE active = 1 "
+                    "AND integration_id IN ('opencode', 'opencode-go') "
+                    "ORDER BY time_updated DESC"
+                ).fetchall()
+            finally:
+                con.close()
+            for (raw,) in rows:
+                try:
+                    val = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(val, dict):
+                    key = val.get("key") or val.get("access") or val.get("token")
+                    if key:
+                        return str(key)
+        except sqlite3.Error:
+            pass
+    # 旧版 OpenCode 存在 auth.json
+    try:
+        with open(OPENCODE_AUTH_PATH, "r", encoding="utf-8") as f:
+            auth = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    entry = auth.get("opencode-go") if isinstance(auth, dict) else None
+    if isinstance(entry, dict):
+        return str(entry.get("key") or entry.get("access") or "")
+    return ""
+
 
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
@@ -73,6 +139,9 @@ def load_config():
                      ("NNW_TRANSLATE_MODEL", "model")):
         if os.environ.get(env):
             cfg[key] = os.environ[env]
+    # OpenCode Go 订阅：没单独填 key 时复用本机 OpenCode 的登录态
+    if not cfg.get("api_key") and is_opencode_go(cfg):
+        cfg["api_key"] = opencode_go_key()
     return cfg
 
 
@@ -95,17 +164,29 @@ def cache_key(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def cache_get(con, key):
+def cache_get_many(con, keys):
+    if not keys:
+        return {}
+    placeholders = ",".join(["?"] * len(keys))
     with LOCK:
-        row = con.execute("SELECT dst FROM cache WHERE hash = ?", (key,)).fetchone()
-    return row[0] if row else None
+        rows = con.execute(
+            "SELECT hash, dst FROM cache WHERE hash IN (%s)" % placeholders,
+            list(keys),
+        ).fetchall()
+    return {h: d for h, d in rows if isinstance(d, str) and d.strip()}
 
 
-def cache_put(con, key, src, dst):
-    with LOCK:
-        con.execute(
+def cache_put_many(con, rows):
+    """一次事务写入多条非空译文；空译文不进入缓存。"""
+    now = int(time.time())
+    clean = [(key, src, dst) for key, src, dst in rows
+             if isinstance(dst, str) and dst.strip()]
+    if not clean:
+        return
+    with LOCK, con:
+        con.executemany(
             "INSERT OR REPLACE INTO cache (hash, src, dst, ts) VALUES (?, ?, ?, ?)",
-            (key, src, dst, int(time.time())),
+            [(key, src, dst, now) for key, src, dst in clean],
         )
         con.commit()
 
@@ -136,9 +217,11 @@ def call_llm(cfg, texts):
         "temperature": float(cfg.get("temperature", 0.2)),
         "max_tokens": 8000,
     }
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     if cfg.get("api_key"):
         headers["Authorization"] = "Bearer " + cfg["api_key"]
+    if is_opencode_go(cfg):
+        headers["x-opencode-session"] = OPENCODE_SESSION
 
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     req = urllib.request.Request(
@@ -147,7 +230,8 @@ def call_llm(cfg, texts):
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    timeout = float(cfg.get("upstream_timeout", 60))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     content = data["choices"][0]["message"]["content"]
     return parse_translations(content, len(texts))
@@ -169,19 +253,80 @@ def parse_translations(content, expected):
     out = obj.get("translations") if isinstance(obj, dict) else obj
     if not isinstance(out, list):
         raise ValueError("bad translations payload")
-    out = [str(x) for x in out]
+    out = [x.strip() if isinstance(x, str) else "" for x in out]
     if len(out) != expected:
         raise ValueError("length mismatch: %d != %d" % (len(out), expected))
     return out
 
 
+def _is_payload_error(err):
+    return isinstance(err, (ValueError, KeyError, IndexError, TypeError))
+
+
+def _translate_group(cfg, chunk, attempts, delay, deadline, budget, allow_retry):
+    """调用上游；坏 JSON/长度错误时拆小批次，整体服务错误直接返回 None。"""
+    if not chunk:
+        return []
+    tries = attempts if allow_retry else 1
+    last_err = None
+    for attempt in range(tries):
+        if budget[0] <= 0 or time.monotonic() >= deadline:
+            break
+        budget[0] -= 1
+        try:
+            out = call_llm(cfg, chunk)
+            if not isinstance(out, list) or len(out) != len(chunk):
+                raise ValueError("length mismatch")
+            return [str(x).strip() if isinstance(x, str) else "" for x in out]
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+                break
+            sleep_for = delay * (attempt + 1)
+            if attempt + 1 < tries and time.monotonic() + sleep_for < deadline:
+                time.sleep(sleep_for)
+    if len(chunk) > 1 and _is_payload_error(last_err) and time.monotonic() < deadline and budget[0] > 0:
+        mid = len(chunk) // 2
+        left = _translate_group(cfg, chunk[:mid], attempts, delay, deadline, budget, False)
+        right = _translate_group(cfg, chunk[mid:], attempts, delay, deadline, budget, False)
+        if left is None and right is None:
+            return None
+        left = left if left is not None else [""] * mid
+        right = right if right is not None else [""] * (len(chunk) - mid)
+        return left + right
+    return None
+
+
+def _translate_with_retry(cfg, chunk):
+    if not chunk:
+        return []
+    attempts = max(1, int(cfg.get("upstream_attempts", 2)))
+    delay = max(0.0, float(cfg.get("retry_delay", 0.5)))
+    budget = [max(1, int(cfg.get("fallback_max_calls", 12)))]
+    deadline = time.monotonic() + float(cfg.get("fallback_budget", 20))
+    out = _translate_group(cfg, chunk, attempts, delay, deadline, budget, True)
+    if out is None:
+        return [""] * len(chunk)
+    # 只有模型明确返回了数组、但个别位置为空时，才单独补试这些位置。
+    for i, val in enumerate(out):
+        if val:
+            continue
+        if budget[0] <= 0 or time.monotonic() >= deadline:
+            break
+        sub = _translate_group(cfg, [chunk[i]], 1, delay, deadline, budget, False)
+        if sub and sub[0]:
+            out[i] = sub[0]
+    return out
+
+
 def translate_batch(cfg, texts, con):
-    results = [None] * len(texts)
+    results = [""] * len(texts)
+    keys = [cache_key(t) for t in texts]
+    cached = cache_get_many(con, set(keys))
     todo = []
-    for i, t in enumerate(texts):
-        cached = cache_get(con, cache_key(t))
-        if cached:
-            results[i] = cached
+    for i, key in enumerate(keys):
+        if key in cached:
+            results[i] = cached[key]
         else:
             todo.append(i)
 
@@ -191,31 +336,14 @@ def translate_batch(cfg, texts, con):
             idx = todo[start:start + batch_size]
             chunk = [texts[i] for i in idx]
             translated = _translate_with_retry(cfg, chunk)
+            rows = []
             for i, src, dst in zip(idx, chunk, translated):
-                results[i] = dst
-                cache_put(con, cache_key(src), src, dst)
+                if isinstance(dst, str) and dst.strip():
+                    results[i] = dst
+                    rows.append((cache_key(src), src, dst))
+            cache_put_many(con, rows)
 
-    return [r if r is not None else "" for r in results]
-
-
-def _translate_with_retry(cfg, chunk):
-    last_err = None
-    for attempt in range(3):
-        try:
-            return call_llm(cfg, chunk)
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            time.sleep(1.5 * (attempt + 1))
-    # 批量失败 → 逐段兜底，尽量多翻一些
-    if len(chunk) > 1:
-        out = []
-        for t in chunk:
-            try:
-                out.append(call_llm(cfg, [t])[0])
-            except Exception:
-                out.append("")
-        return out
-    raise RuntimeError("翻译失败: %s" % last_err)
+    return results
 
 
 def mock_translate(texts):
@@ -262,8 +390,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] == "/health":
             self._json(200, {
                 "ok": True,
-                "engine": "mock" if MOCK else "openai-compatible",
-                "configured": MOCK or bool(self.cfg.get("api_key")) or "localhost" in str(self.cfg.get("base_url")),
+                "engine": "mock" if MOCK else ("opencode-go" if is_opencode_go(self.cfg) else "openai-compatible"),
+                "configured": is_configured(self.cfg),
                 "model": self.cfg.get("model"),
             })
         else:
@@ -285,11 +413,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if MOCK:
                 out = mock_translate(texts)
-            elif not self.cfg.get("api_key") and "localhost" not in str(self.cfg.get("base_url")):
+            elif not is_configured(self.cfg):
                 self._json(503, {"error": "没有配置 API key，请编辑 ~/.nnw-translate/config.json"})
                 return
             else:
                 out = translate_batch(self.cfg, texts, self.con)
+                if not any(isinstance(x, str) and x.strip() for x in out):
+                    self._json(502, {"error": "翻译失败：上游未返回有效译文"})
+                    return
             self._json(200, {"translations": out})
         except urllib.error.HTTPError as e:
             detail = ""
@@ -300,6 +431,8 @@ class Handler(BaseHTTPRequestHandler):
             tip = ""
             if e.code in (401, 403):
                 tip = "（API key 无效或没有权限）"
+                if "api_key_expired" in detail:
+                    tip = "（OpenCode Go API key 已过期，请到 OpenCode Console 重新生成并写入配置）"
             elif e.code == 429:
                 tip = "（请求太频繁或额度用尽）"
             self._json(502, {"error": "上游 API 错误 %s%s %s" % (e.code, tip, detail)})
@@ -332,7 +465,7 @@ def main():
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
         scheme = "https"
 
-    configured = MOCK or bool(Handler.cfg.get("api_key")) or "localhost" in str(Handler.cfg.get("base_url"))
+    configured = is_configured(Handler.cfg)
     print("NNW 中英对照服务已启动: %s://%s:%d  model=%s  key=%s"
           % (scheme, args.host, args.port, Handler.cfg.get("model"),
              "已配置" if configured else "未配置"), flush=True)

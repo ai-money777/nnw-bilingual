@@ -10,7 +10,7 @@ Bilingual, paragraph-level translation inside NetNewsWire’s reading view — E
 
 - **不换阅读器、不重新订阅**：用自定义主题实现，保留你现有的订阅、已读状态、同步账号。
 - **段落级对照**：不是整篇塞一段译文，而是逐段跟随原文。
-- **任意 OpenAI 兼容接口**：DeepSeek、OpenAI、硅基流动、Ollama 本地模型都可以。
+- **任意 OpenAI 兼容接口**：OpenCode Go 订阅、DeepSeek、OpenAI、硅基流动、Ollama 本地模型都可以。
 - **本地优先**：翻译服务跑在自己电脑上，只监听 `127.0.0.1`；原文只发给你选的 API。
 - **有缓存**：同一段文字只翻一次，重看旧文章不重复花钱。
 - **自动跳过中文**：少数派、36氪这类源不会触发翻译。
@@ -60,10 +60,13 @@ cd nnw-bilingual
 
 | 服务 | base_url | model 示例 |
 |---|---|---|
+| OpenCode Go 订阅 | `https://opencode.ai/inference/go/openai/v1` | `deepseek-v4.1-flash`（或 `glm-5.3-flash`） |
 | DeepSeek | `https://api.deepseek.com` | `deepseek-chat` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
 | 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` |
 | Ollama 本地 | `http://localhost:11434/v1` | `qwen2.5:7b`（不需要 key） |
+
+OpenCode Go 订阅：`./install.sh` 里选 `1) OpenCode Go 订阅`。`api_key` 留空时，会依次读取环境变量 `OPENCODE_GO_API_KEY`、`OPENCODE_API_KEY`，或本机 OpenCode 的登录态 `~/.local/share/opencode/auth.json`（`opencode-go` 条目），不用重复填 key。OpenCode Go 的 API key 在 [OpenCode Console](https://opencode.ai/console) 生成；如果旧 key 失效（返回 `api_key_expired`），重新生成后填入配置或 `OPENCODE_GO_API_KEY` 即可。模型可用 `curl https://opencode.ai/inference/go/v1/models` 查询。
 
 改完执行：
 
@@ -99,7 +102,8 @@ NetNewsWire 文章页
                     ▼
         本机翻译服务（Python，标准库，无依赖）
              ├─ SQLite 缓存
-             └─ 调用 OpenAI 兼容 /chat/completions
+             ├─ 调用 OpenAI 兼容 /chat/completions（含 OpenCode Go 订阅接口）
+             └─ OpenCode Go 自动附带 User-Agent 与 x-opencode-session
 ```
 
 主题文件在 `theme/NNW Bilingual.nnwtheme/`，安装后显示为「中英对照」。
@@ -119,6 +123,14 @@ NetNewsWire 文章页
 
 **证书过期**
 证书有效期 825 天。删掉 `~/.nnw-translate/certs/` 再跑一次 `./install.sh` 即可重新生成。
+
+## 开发与测试
+
+```bash
+./tests/run.sh
+```
+
+服务回归测试使用临时缓存和 mock 上游；模板测试在无头浏览器里执行真实 `template.html`，覆盖摘要嵌套 HTML、普通正文、慢响应、坏 JSON、空译文和部分失败。
 
 ## 许可
 
